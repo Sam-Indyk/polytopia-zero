@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import time
 from collections import defaultdict
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -32,6 +33,7 @@ from polytrain.evaluate import play_match
 from polytrain.league import League, MainExploiter
 from polytrain.pool import FrozenOpponent
 from polytrain import profiles
+from polytrain.parallel import ParallelCollector, default_workers
 from polytrain.ppo import PPOConfig, PPOLearner
 from polytrain.rollout import TypeNovelty, collect
 from polytrain.train import NetAgent, build_policy
@@ -112,6 +114,22 @@ def make_opponent_fn(member, policy_template, rules, device):
     return fn
 
 
+# The league's scripted member. A `partial` rather than a lambda because parallel
+# rollouts send it to the worker processes, and a lambda cannot be pickled.
+SCRIPTED_FACTORY = partial(ScriptedBot, never_peace=True)
+
+
+def league_agent(member, built, policy_template, rules, device):
+    """`("scripted", agent)` or `("net", ARPolicy)` for a member, cached in `built`."""
+    if member.name not in built:
+        if member.kind == "scripted":
+            built[member.name] = ("scripted", member.factory(0))
+        else:
+            frozen = FrozenOpponent(policy_template.net, member.state, device)
+            built[member.name] = ("net", ARPolicy(frozen.net, rules, device=device))
+    return built[member.name]
+
+
 def make_seat_opponent_fn(assign, primary, policy_template, rules, device,
                           built=None):
     """An opponent that fills different seats with *different* league members.
@@ -137,16 +155,6 @@ def make_seat_opponent_fn(assign, primary, policy_template, rules, device,
     if built is None:
         built = {}
 
-    def agent_for(member):
-        if member.name not in built:
-            if member.kind == "scripted":
-                built[member.name] = ("scripted", member.factory(0))
-            else:
-                frozen = FrozenOpponent(policy_template.net, member.state, device)
-                built[member.name] = ("net", ARPolicy(frozen.net, rules,
-                                                      device=device))
-        return built[member.name]
-
     def fn(games, gis):
         out: list = [None] * len(games)
         groups: dict[str, list[int]] = defaultdict(list)
@@ -156,7 +164,8 @@ def make_seat_opponent_fn(assign, primary, policy_template, rules, device,
             groups[m.name].append(k)
             members[m.name] = m
         for name, ks in groups.items():
-            kind, obj = agent_for(members[name])
+            kind, obj = league_agent(members[name], built, policy_template, rules,
+                                     device)
             if kind == "scripted":
                 for k in ks:
                     out[k] = obj.act(games[k])
@@ -264,6 +273,11 @@ def main() -> None:
     ap.add_argument("--league-save-every", type=int, default=20,
                     help="persist the opponent pool every N iterations (it is "
                          "large: capacity x model size)")
+    ap.add_argument("--workers", type=int, default=0,
+                    help="processes stepping the games while this one runs the "
+                         "network. 0 = everything in one process, -1 = one per "
+                         "core less one. Measure with scripts/bench_rollout.py; "
+                         "see polytrain/parallel.py.")
     ap.add_argument("--smoke", action="store_true")
     args = ap.parse_args()
 
@@ -313,7 +327,7 @@ def main() -> None:
                                            precision=args.precision))
     league = League(capacity=args.league_size)
     if args.league_scripted:
-        league.add_scripted("scripted", lambda s: ScriptedBot(seed=s, never_peace=True))
+        league.add_scripted("scripted", SCRIPTED_FACTORY)
         print("league includes ScriptedBot -> OSLA is the held-out gate")
     exploiter = MainExploiter()
     rng = np.random.default_rng(args.seed)
@@ -371,6 +385,11 @@ def main() -> None:
 
     games_self = None
     games_vs = None
+    collector = None
+    if args.workers:
+        collector = ParallelCollector(
+            args.games, args.workers if args.workers > 0 else default_workers())
+        print(f"parallel rollouts: {collector.workers} workers")
 
     def snapshot_blob(it, elo, wr_scr=None, wr_osla=None):
         return {"model": policy.net.state_dict(), "cfg": cfg.__dict__,
@@ -418,14 +437,20 @@ def main() -> None:
             # per game and are picked up as episodes end.
             if size != stage_size:
                 games_self = games_vs = None
+                if collector is not None:
+                    collector.forget_games()
                 stage_size = size
 
+        common = dict(size=size, seed=args.seed + it * 1000, shaping=shaping,
+                      max_turns=(args.max_turns or None), map_types=map_types,
+                      specs=specs, novelty=novelty)
         if member is None:
-            roll, stats, games_self = collect(
-                policy, args.games, args.rollout, size=size,
-                seed=args.seed + it * 1000, shaping=shaping,
-                max_turns=(args.max_turns or None), games=games_self,
-                map_types=map_types, specs=specs, novelty=novelty)
+            if collector is not None:
+                roll, stats = collector.collect(policy, args.rollout, games="self",
+                                                **common)
+            else:
+                roll, stats, games_self = collect(
+                    policy, args.games, args.rollout, games=games_self, **common)
             label = "self"
         else:
             # Who sits where. Every seat gets its own draw from the league,
@@ -451,19 +476,29 @@ def main() -> None:
             live_names = {m.name for m in league.members}
             for gone in [k for k in opp_cache if k not in live_names]:
                 opp_cache.pop(gone, None)
-            opp_fn = make_seat_opponent_fn(assign, member, policy, rules, device,
-                                           built=opp_cache)
-            roll, stats, games_vs = collect(
-                policy, args.games, args.rollout, size=size,
-                seed=args.seed + it * 1000, shaping=shaping,
-                max_turns=(args.max_turns or None), games=games_vs, opponent=opp_fn,
-                map_types=map_types, specs=specs, seat_members=seat_members, novelty=novelty)
+            by_name = {m.name: m for gi in assign for m in assign[gi].values()}
+            if collector is not None:
+                # A scripted bot is Python, so it plays inside the workers and
+                # travels as its factory; a snapshot is batched on the GPU here.
+                everyone = {member.name: member, **by_name}
+                opponents = {
+                    m.name: (m.factory if m.kind == "scripted" else
+                             league_agent(m, opp_cache, policy, rules, device)[1])
+                    for m in everyone.values()}
+                roll, stats = collector.collect(
+                    policy, args.rollout, games="league", opponents=opponents,
+                    seat_members=seat_members, primary=member.name, **common)
+            else:
+                opp_fn = make_seat_opponent_fn(assign, member, policy, rules,
+                                               device, built=opp_cache)
+                roll, stats, games_vs = collect(
+                    policy, args.games, args.rollout, games=games_vs,
+                    opponent=opp_fn, seat_members=seat_members, **common)
             label = member.name
             # Elo per opponent identity. `learner_result` is now the learner's
             # *average pairwise* result, which is unbiased at any seat count;
             # `member_results` splits it by who was actually beaten.
             by_member = stats.get("member_results", {})
-            by_name = {m.name: m for gi in assign for m in assign[gi].values()}
             for name, results in by_member.items():
                 league.record_results(by_name.get(name), results)
             if not by_member:
@@ -582,7 +617,7 @@ def main() -> None:
             # iteration.
             anchor = next((m for m in league.scripted), None)
             if anchor is None:
-                anchor = league.add_scripted("scripted", lambda s: ScriptedBot(seed=s, never_peace=True))
+                anchor = league.add_scripted("scripted", SCRIPTED_FACTORY)
             before = league.main_elo
             league.record_results(anchor, [1.0] * round(vs_scr.score)
                                   + [0.0] * (vs_scr.games - round(vs_scr.score)))
@@ -621,6 +656,8 @@ def main() -> None:
             print(f"  exploiter beat main at {exploiter.win_rate:.0%} — resetting")
             exploiter.note_reset()
 
+    if collector is not None:
+        collector.close()
     print("\n" + league.render())
     print(f"\ndone in {time.perf_counter()-t0:.0f}s")
 

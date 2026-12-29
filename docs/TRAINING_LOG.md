@@ -295,8 +295,9 @@ false diagnosis.
 
 ## Recommended order of work on the new machine
 
-1. **Parallel rollout** (`polytrain/parallel.py` rewrite). The prerequisite for
-   everything else, and it needs no GPU — buildable anywhere.
+1. **Parallel rollout** — built since this was written (`--workers`, see
+   `CLAUDE.md`). What remains is measuring it on the training machine with
+   `scripts/bench_rollout.py`.
 2. **Re-run run 7's config** to confirm the gradual curriculum reaches run 4's
    22/32 and then keeps going through the first map-type boundaries.
 3. **Then scale the net**, with samples scaled alongside it. 256×16 (20.5M) is

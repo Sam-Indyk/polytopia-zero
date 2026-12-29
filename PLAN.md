@@ -133,14 +133,11 @@ compute-bound on *generating its own data*.
    parallel environments; otherwise a bigger net just makes each rollout step
    slower and starves the learner.
 
-**Known gap to close before that box arrives:** the current multiprocess rollout
-puts a whole policy copy in each worker, which measured *worse* than
-single-process GPU for large nets (CPU inference collapses; several processes
-sharing one GPU merely contend). The architecture that scales to 96 cores + 4 GPUs
-is workers doing env/encode/mask over shared memory while a dedicated inference
-process batches GPU forwards. That is the one piece of engineering the workstation
-genuinely requires — see the table in `polytrain/parallel.py` for the measurements
-that justify it.
+**The rollout that box needs is built** (`polytrain/parallel.py`, `--workers`):
+workers do env/encode/mask over shared memory while the trainer batches GPU
+forwards. It replaced a pool that put a whole policy copy in each worker, which
+measured *worse* than single-process GPU for large nets. Still open: its speedup
+has only been measured on 4 cores without a GPU, and it drives one GPU, not four.
 
 ## Deferred: map-generation fidelity (M4)
 

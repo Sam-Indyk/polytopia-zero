@@ -1,11 +1,17 @@
-"""Multiprocess rollout collection.
+"""Parallel rollout: workers run the games, the trainer runs the network.
 
-These spawn real worker processes, so they are slower than the rest of the suite
-but they are the only thing that catches the failure modes that matter here:
-weights not actually reaching workers, shards merging into a mis-aligned batch,
-or the batch coming back in a dtype the learner can't consume.
+The claim worth testing is that going parallel changes *nothing* but the time it
+takes. Self-play is therefore compared bit for bit against `rollout.collect`,
+which is a much stronger check than looking at shapes: a mask read one step late,
+two games swapped, or a reward credited to the wrong seat all show up in it.
+
+These spawn real processes, because the failure modes that matter (a stale
+buffer, a worker that dies and leaves the trainer waiting forever) do not exist
+without them.
 """
 from __future__ import annotations
+
+from functools import partial
 
 import numpy as np
 import pytest
@@ -14,105 +20,182 @@ torch = pytest.importorskip("torch")
 
 from polyengine import masks as M
 from polyengine import obs as O
+from polyengine.agents.scripted import ScriptedBot
 from polyengine.core import constants as C
 from polyengine.core.rules import load_ruleset
-from polynet import NetConfig, PolyNet
-from polytrain.parallel import ParallelCollector, _merge, to_device
+from polynet import ARPolicy, NetConfig, PolyNet
+from polytrain import curriculum
+from polytrain.parallel import ParallelCollector, WorkerError
+from polytrain.rollout import TypeNovelty, collect
 
 R = load_ruleset()
+G = 6
+BOT = partial(ScriptedBot, never_peace=True)
+
+pytestmark = pytest.mark.slow
 
 
-def small_cfg():
-    return NetConfig.small(n_planes=O.n_planes(R), global_dim=O.global_dim(R),
-                           n_action_types=C.N_ACTION_TYPES,
-                           subtype_dim=M.subtype_dim(R), n_techs=R.n_techs,
-                           channels=16, blocks=1, head_hidden=32)
+def make_policy(seed: int = 0) -> ARPolicy:
+    torch.manual_seed(seed)
+    net = PolyNet(NetConfig.small(
+        n_planes=O.n_planes(R), global_dim=O.global_dim(R),
+        n_action_types=C.N_ACTION_TYPES, subtype_dim=M.subtype_dim(R),
+        n_techs=R.n_techs, channels=16, blocks=1, head_hidden=32))
+    return ARPolicy(net.eval(), R, device="cpu")
 
 
 @pytest.fixture(scope="module")
 def collector():
-    col = ParallelCollector(small_cfg().__dict__, workers=2)
-    yield col
-    col.close()
+    with ParallelCollector(G, workers=2) as col:
+        yield col
 
 
-# --- merging (no subprocesses needed) -----------------------------------------
-def test_merge_concatenates_shards_and_sums_stats():
-    shard = lambda n, ep: {
-        "n": n, "episodes": ep, "lengths": [5] * ep, "learner_result": [],
-        "adv": np.ones(n), "ret": np.full(n, 2.0), "atype": np.zeros(n, np.int64),
-    }
-    batch, stats = _merge([shard(3, 1), shard(2, 2)])
-    assert batch["atype"].shape == (5,)
-    assert stats["n"] == 5 and stats["episodes"] == 3
-    assert stats["adv"].shape == (5,) and stats["ret"].shape == (5,)
-    assert len(stats["lengths"]) == 3
+@pytest.fixture(autouse=True)
+def fresh_games(request):
+    if "collector" in request.fixturenames:
+        request.getfixturevalue("collector").forget_games()
 
 
-def test_merge_of_nothing_is_empty_not_a_crash():
-    batch, stats = _merge([])
-    assert batch == {} and stats["n"] == 0
+def assert_same_batch(a: dict, b: dict):
+    assert set(a) == set(b)
+    for k in a:
+        assert a[k].dtype == b[k].dtype, k
+        assert torch.equal(a[k], b[k]), k
 
 
-def test_to_device_assigns_the_dtypes_the_learner_expects():
-    batch = {
-        "spatial": np.zeros((2, 3, 4, 4), np.float32),
-        "atype": np.zeros(2, np.int64),
-        "type_mask": np.ones((2, C.N_ACTION_TYPES), bool),
-        "applies_source": np.ones(2, bool),
-        "old_logp": np.zeros(2, np.float32),
-    }
-    out = to_device(batch, torch.device("cpu"))
-    assert out["atype"].dtype == torch.long
-    assert out["type_mask"].dtype == torch.bool
-    assert out["applies_source"].dtype == torch.bool
-    assert out["spatial"].dtype == torch.float32
+def specs_for(kind: str):
+    if kind == "mixed":        # seat counts, map types, tribes and *sizes* differ
+        cur = curriculum.parse("6:2,9:2/3")
+        return [cur.spec(it, i, 3) for i, it in enumerate([1, 9999] * (G // 2))]
+    return None
 
 
-# --- real workers --------------------------------------------------------------
-@pytest.mark.slow
-def test_parallel_collect_returns_a_usable_batch(collector):
-    net = PolyNet(small_cfg())
-    batch, stats = collector.collect(net, n_games=4, rollout_steps=12, size=6,
-                                     seed=1, max_turns=15)
-    assert stats["n"] > 0
-    n = stats["n"]
-    for key in ("spatial", "global", "valid", "type_mask", "atype",
-                "old_logp", "old_value", "applies_source"):
-        assert batch[key].shape[0] == n, f"{key} misaligned with batch size"
-    assert len(stats["adv"]) == n and len(stats["ret"]) == n
-    assert np.isfinite(stats["adv"]).all()
+# --- the main claim ------------------------------------------------------------------
+@pytest.mark.parametrize("specs", ["plain", "mixed"])
+def test_self_play_is_bit_identical_to_the_single_process_loop(collector, specs):
+    """Two segments, so carried-over games and mid-rollout replacements both count."""
+    policy, sp = make_policy(), specs_for(specs)
+    kw = dict(size=6, max_turns=4, shaping=0.05, specs=sp)
+
+    def run(step):
+        torch.manual_seed(7)
+        nov, out, episodes = TypeNovelty(), [], 0
+        for seg in range(2):
+            roll, stats = step(seg, nov)
+            episodes += stats["episodes"]
+            out.append((roll.stack("cpu"), stats, list(roll.traj)))
+        assert episodes > 0, "no game ended; the replacement path went untested"
+        return out, nov.counts
+
+    games = [None]
+
+    def single(seg, nov):
+        roll, stats, games[0] = collect(policy, G, 60, seed=seg * 1000,
+                                        games=games[0], novelty=nov, **kw)
+        return roll, stats
+
+    want, want_counts = run(single)
+    got, got_counts = run(lambda seg, nov: collector.collect(
+        policy, 60, seed=seg * 1000, novelty=nov, **kw))
+
+    for (wb, ws, wt), (gb, gs, gt) in zip(want, got):
+        assert wt == gt
+        assert_same_batch(wb, gb)
+        assert set(ws) == set(gs)
+        for k in ws:
+            if k in ("adv", "ret"):
+                # The bootstrap values may be batched differently.
+                np.testing.assert_allclose(gs[k], ws[k], rtol=0, atol=1e-5)
+            else:
+                assert ws[k] == gs[k], k
+    np.testing.assert_array_equal(want_counts, got_counts)
 
 
-@pytest.mark.slow
-def test_parallel_batch_feeds_the_ppo_update(collector):
-    from polynet import ARPolicy
-    from polytrain.ppo import PPOConfig, PPOLearner
-
-    net = PolyNet(small_cfg())
-    policy = ARPolicy(net, R, device="cpu")
-    batch, stats = collector.collect(net, n_games=4, rollout_steps=12, size=6,
-                                     seed=2, max_turns=15)
-    dev = torch.device("cpu")
-    learner = PPOLearner(policy, PPOConfig(minibatch=8, epochs=1))
-    logs = learner.update(to_device(batch, dev), stats["adv"], stats["ret"])
-    assert np.isfinite(logs["policy_loss"])
-    for p in net.parameters():
-        assert torch.isfinite(p).all()
+# --- league play -----------------------------------------------------------------------
+def league_segment(col, policy, opponents, members, seed=5):
+    torch.manual_seed(seed)
+    roll, stats = col.collect(policy, 80, size=6, seed=seed, max_turns=4,
+                              games="league", opponents=opponents,
+                              seat_members=members, primary="old")
+    return roll, stats
 
 
-@pytest.mark.slow
-def test_workers_receive_the_current_weights(collector):
-    """A degenerate net must produce a different batch than a fresh one."""
-    net = PolyNet(small_cfg())
-    _, stats_a = collector.collect(net, n_games=4, rollout_steps=16, size=6,
-                                   seed=3, max_turns=15, persist=False)
+def test_league_games_do_not_depend_on_the_worker_count(collector):
+    """Frozen nets and scripted bots together, dealt over 2 workers and over 3."""
+    policy = make_policy(0)
+    opponents = {"old": make_policy(1), "older": make_policy(2), "bot": BOT}
+    members = [{q: ("old", "older", "bot")[(gi + q) % 3] for q in range(2)}
+               for gi in range(G)]
+    a, sa = league_segment(collector, policy, opponents, members)
+    a = a.stack("cpu")
+    with ParallelCollector(G, workers=3) as other:
+        b, sb = league_segment(other, policy, opponents, members)
+        assert_same_batch(a, b.stack("cpu"))
+    np.testing.assert_array_equal(sa["adv"], sb["adv"])
+    assert sa["member_results"] == sb["member_results"]
+    assert set(sa["member_results"]) == {"old", "older", "bot"}
+
+
+def test_only_the_learners_own_decisions_are_stored(collector):
+    policy = make_policy(0)
+    roll, stats = league_segment(collector, policy, {"old": make_policy(1)}, None)
+    assert 0 < len(roll) < 80 * G
+    assert all(p == gi % 2 for gi, p in roll.traj)
+    assert len(stats["learner_result"]) == stats["episodes"] > 0
+    assert "member_results" not in stats
+
+
+def test_stored_choices_are_what_the_learner_would_score(collector):
+    """Re-scoring the batch must reproduce the log-probs it was sampled with.
+
+    PPO's ratio starts from this equality. It breaks if a stored mask or
+    observation belongs to a different decision than the stored action.
+    """
+    policy = make_policy(0)
+    opponents = {"old": make_policy(1), "bot": BOT}
+    members = [{0: "bot", 1: "old"}, {0: "old", 1: "bot"}] * (G // 2)
+    roll, _ = league_segment(collector, policy, opponents, members)
+    batch = roll.stack("cpu")
     with torch.no_grad():
-        for p in net.parameters():
-            p.mul_(0.0)
-    _, stats_b = collector.collect(net, n_games=4, rollout_steps=16, size=6,
-                                   seed=3, max_turns=15, persist=False)
-    # Same seed and games; only the weights changed. With a zeroed net the
-    # policy is uniform over legal actions, so behaviour (and episode stats)
-    # should differ from the randomly-initialised one.
-    assert stats_a["n"] > 0 and stats_b["n"] > 0
+        out = policy.evaluate(batch)
+    torch.testing.assert_close(out["logp"], batch["old_logp"], atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(out["value"], batch["old_value"], atol=1e-4, rtol=1e-4)
+
+
+def test_a_board_size_change_reallocates(collector):
+    policy = make_policy()
+    small, _ = collector.collect(policy, 6, size=6)
+    kept = small.stack("cpu")["spatial"].clone()
+    collector.forget_games()
+    big, _ = collector.collect(policy, 6, size=8)
+    assert kept.shape[-1] == 6 and big.stack("cpu")["spatial"].shape[-1] == 8
+
+
+# --- failure ------------------------------------------------------------------------------
+def broken_bot(seed):
+    raise ValueError("this bot is broken")
+
+
+def test_an_error_in_a_worker_reaches_the_trainer():
+    with ParallelCollector(2, workers=2) as col:
+        with pytest.raises(WorkerError, match="this bot is broken"):
+            col.collect(make_policy(), 40, size=6, opponents={"b": broken_bot},
+                        primary="b")
+        with pytest.raises(WorkerError, match="closed"):
+            col.collect(make_policy(), 4, size=6)
+
+
+def test_a_dead_worker_is_an_error_not_a_hang():
+    """The overnight supervisor restarts a trainer that exits. It cannot help one
+    that waits forever."""
+    with ParallelCollector(2, workers=2) as col:
+        col.collect(make_policy(), 4, size=6)
+        name = col._block.shm.name
+        col._procs[1].kill()
+        with pytest.raises(WorkerError, match="worker 1 failed: the process died"):
+            for _ in range(3):
+                col.collect(make_policy(), 4, size=6)
+        assert not col._procs
+    from multiprocessing import shared_memory
+    with pytest.raises(FileNotFoundError):
+        shared_memory.SharedMemory(name=name)

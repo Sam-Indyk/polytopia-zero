@@ -55,7 +55,6 @@ class BatchEncoder:
                             for s, p in pairs])
         glob = np.stack([O.encode_global(s, p, rules) for s, p in pairs])
 
-        n_tiles_pad = pad * pad
         valid = np.zeros((len(pairs), 1, pad, pad), dtype=np.float32)
         type_mask = np.zeros((len(pairs), C.N_ACTION_TYPES), dtype=bool)
         all_masks = []
@@ -74,28 +73,133 @@ class BatchEncoder:
             "masks": all_masks,
             "pad": pad,
             "sizes": sizes,
-            "uniform": all(sz == pad for sz in sizes),
-            "n_tiles_pad": n_tiles_pad,
         }
 
-    def write_tile_mask(self, out_row: np.ndarray, flat_mask: np.ndarray,
-                        size: int, pad: int, uniform: bool) -> None:
-        """Write an engine tile mask (size*size) into a padded row in place.
 
-        When every game in the batch is the map size we padded to, padded and
-        engine indices coincide and the re-indexing is a straight copy.
-        """
-        if uniform:
-            out_row[:flat_mask.size] = flat_mask
-        else:
-            out_row.reshape(pad, pad)[:size, :size] = flat_mask.reshape(size, size)
+# --- padded <-> engine tile indices --------------------------------------------
+# Module functions rather than encoder methods because two callers share them:
+# `ARPolicy.act` below, and the rollout workers in `polytrain.parallel`, which
+# have an engine but no network.
+def write_tile_mask(out_row: np.ndarray, flat_mask: np.ndarray,
+                    size: int, pad: int) -> None:
+    """Write an engine tile mask (size*size) into a padded row in place."""
+    if size == pad:                    # indices coincide: a straight copy
+        out_row[:] = flat_mask
+    else:
+        out_row.reshape(pad, pad)[:size, :size] = flat_mask.reshape(size, size)
 
-    def to_engine_tile(self, padded_idx: int, size: int, pad: int,
-                       uniform: bool = False) -> int:
-        if uniform:
-            return int(padded_idx)
-        y, x = divmod(int(padded_idx), pad)
-        return y * size + x
+
+def to_engine_tile(padded_idx: int, size: int, pad: int) -> int:
+    if size == pad:
+        return padded_idx
+    y, x = divmod(padded_idx, pad)
+    return y * size + x
+
+
+def write_choice_masks(am, at: int, src: int, size: int, pad: int,
+                       tgt_row: np.ndarray, sub_row: np.ndarray) -> None:
+    """Target and sub-type masks for one game, given its type and (padded) source.
+
+    Both rows must arrive zeroed; a head that does not apply is left all-False.
+    """
+    eng_src = to_engine_tile(src, size, pad) if at in M.NEEDS_SOURCE else -1
+    if at in M.NEEDS_TARGET:
+        write_tile_mask(tgt_row, am.targets(at, eng_src), size, pad)
+    if at in M.NEEDS_SUBTYPE:
+        # BUILD/REWARD sub-types depend on which source tile was picked.
+        sub_row[:] = am.subtypes(at, eng_src)
+
+
+def decode_action(at: int, src: int, tgt: int, sub: int, size: int,
+                  pad: int) -> Action:
+    """Turn the four (padded) head choices into an engine action."""
+    eng_src = to_engine_tile(src, size, pad) if at in M.NEEDS_SOURCE else -1
+    dst = -1
+    if at in M.NEEDS_TARGET:
+        dst = to_engine_tile(tgt, size, pad)
+    elif at == C.A_CAPTURE:
+        dst = eng_src
+    return Action(at, eng_src, dst, sub if at in M.NEEDS_SUBTYPE else -1)
+
+
+class HeadSampler:
+    """One batch of decisions, sampled head by head.
+
+    The heads are auto-regressive and each one's *mask* depends on the choice
+    before it, so sampling has to stop twice and ask the engine a question. This
+    class is the network half of that conversation; whoever holds the engine
+    answers. `ARPolicy.act` answers in-process and `polytrain.parallel` answers
+    from worker processes, and because both drive this one class the two cannot
+    disagree about the factorisation or the order random numbers are drawn in.
+
+        turn = HeadSampler(policy, batch)     # trunk, then the type head
+        turn.choose_source(src_mask)          # reads turn.atype
+        info = turn.finish(tgt_mask, sub_mask)  # reads turn.src
+
+    `atype`, `src`, `tgt` and `sub` are host arrays, pulled once per head:
+    indexing a CUDA tensor per game forces a device sync each time, which used
+    to dominate rollout cost.
+    """
+
+    @torch.no_grad()
+    def __init__(self, policy: "ARPolicy", batch: dict, greedy: bool = False,
+                 generator=None):
+        self.p, self.batch = policy, batch
+        self.greedy, self.generator = greedy, generator
+        self._feat, self._ctx = policy.net.trunk(
+            batch["spatial"], batch["global"], batch["valid"])
+        self._atype, self._lp_type = self._sample(
+            policy.net.type_logits(self._ctx), batch["type_mask"])
+        self.atype = self._atype.cpu().numpy()
+
+    def _sample(self, logits, mask):
+        idx, logp, _ = sample_masked(logits, mask, self.generator, self.greedy)
+        return idx, logp
+
+    @torch.no_grad()
+    def choose_source(self, src_mask: np.ndarray) -> None:
+        p = self.p
+        self._src_mask = _t(src_mask, p.device, torch.bool)
+        src, self._lp_src = self._sample(
+            p.net.source_logits(self._feat, self._atype), self._src_mask)
+        self._src_applies = _t(np.isin(self.atype, p._src_types), p.device, torch.bool)
+        self._src = torch.where(self._src_applies, src, torch.zeros_like(src))
+        self.src = self._src.cpu().numpy()
+
+    @torch.no_grad()
+    def finish(self, tgt_mask: np.ndarray, sub_mask: np.ndarray) -> dict:
+        p, net = self.p, self.p.net
+        tgt_mask_t = _t(tgt_mask, p.device, torch.bool)
+        tgt, lp_tgt = self._sample(
+            net.target_logits(self._feat, self._atype, self._src), tgt_mask_t)
+        sub_mask_t = _t(sub_mask, p.device, torch.bool)
+        src_for_sub = torch.where(self._src_applies, self._src,
+                                  torch.full_like(self._src, -1))
+        sub, lp_sub = self._sample(
+            net.subtype_logits(self._feat, self._ctx, self._atype, src_for_sub),
+            sub_mask_t)
+        value, _, _ = net.value_and_aux(self._ctx)
+        self.tgt, self.sub = tgt.cpu().numpy(), sub.cpu().numpy()
+
+        tgt_applies = _t(np.isin(self.atype, p._tgt_types), p.device, torch.bool)
+        sub_applies = _t(np.isin(self.atype, p._sub_types), p.device, torch.bool)
+        logp = (self._lp_type + self._lp_src * self._src_applies
+                + lp_tgt * tgt_applies + lp_sub * sub_applies)
+        return {
+            "logp": logp,
+            "value": value,
+            "atype": self._atype,
+            "src_idx": self._src,
+            "tgt_idx": tgt,
+            "sub_idx": sub,
+            "type_mask": self.batch["type_mask"],
+            "src_mask": self._src_mask,
+            "tgt_mask": tgt_mask_t,
+            "sub_mask": sub_mask_t,
+            "spatial": self.batch["spatial"],
+            "global": self.batch["global"],
+            "valid": self.batch["valid"],
+        }
 
 
 class ARPolicy:
@@ -124,7 +228,11 @@ class ARPolicy:
         """
         if not pairs:
             return np.zeros(0, dtype=np.float32)
-        batch = self.enc.encode(pairs, with_masks=False)
+        return self.batch_value(self.enc.encode(pairs, with_masks=False))
+
+    @torch.no_grad()
+    def batch_value(self, batch: dict) -> np.ndarray:
+        """V(s) for an already-encoded batch."""
         _, ctx = self.net.trunk(batch["spatial"], batch["global"], batch["valid"])
         return self.net.value(ctx).detach().cpu().numpy().reshape(-1)
 
@@ -132,106 +240,27 @@ class ARPolicy:
     def act(self, pairs: list[tuple[object, int]], greedy: bool = False,
             generator=None) -> tuple[list[Action], dict]:
         batch = self.enc.encode(pairs)
-        feat, ctx = self.net.trunk(batch["spatial"], batch["global"], batch["valid"])
+        pad, sizes, masks = batch["pad"], batch["sizes"], batch["masks"]
         b = len(pairs)
-        pad = batch["pad"]
 
-        atype, lp_type, _ = sample_masked(self.net.type_logits(ctx),
-                                          batch["type_mask"], generator, greedy)
-        # Pull the sampled types to host ONCE. Indexing a CUDA tensor per game
-        # (`int(atype[i])`) forces a device synchronisation each time, which
-        # dominated rollout cost far more than any of the actual computation.
-        atype_np = atype.cpu().numpy()
-        sizes = batch["sizes"]
-        uniform = batch["uniform"]
-
-        # source
-        src_mask = np.zeros((b, batch["n_tiles_pad"]), dtype=bool)
+        turn = HeadSampler(self, batch, greedy, generator)
+        src_mask = np.zeros((b, pad * pad), dtype=bool)
         for i in range(b):
-            at = int(atype_np[i])
+            at = int(turn.atype[i])
             if at in M.NEEDS_SOURCE:
-                self.enc.write_tile_mask(src_mask[i], batch["masks"][i].sources(at),
-                                         sizes[i], pad, uniform)
-        src_mask_t = _t(src_mask, self.device, torch.bool)
-        src_idx, lp_src, _ = sample_masked(self.net.source_logits(feat, atype),
-                                           src_mask_t, generator, greedy)
-        src_applies_np = np.isin(atype_np, self._src_types)
-        src_applies = _t(src_applies_np, self.device, torch.bool)
-        src_idx = torch.where(src_applies, src_idx, torch.zeros_like(src_idx))
-        src_np = src_idx.cpu().numpy()
+                write_tile_mask(src_mask[i], masks[i].sources(at), sizes[i], pad)
+        turn.choose_source(src_mask)
 
-        # target
-        tgt_mask = np.zeros((b, batch["n_tiles_pad"]), dtype=bool)
-        for i in range(b):
-            at = int(atype_np[i])
-            if at in M.NEEDS_TARGET:
-                eng_src = self.enc.to_engine_tile(int(src_np[i]), sizes[i], pad, uniform)
-                self.enc.write_tile_mask(
-                    tgt_mask[i], batch["masks"][i].targets(at, eng_src),
-                    sizes[i], pad, uniform)
-        tgt_mask_t = _t(tgt_mask, self.device, torch.bool)
-        tgt_idx, lp_tgt, _ = sample_masked(
-            self.net.target_logits(feat, atype, src_idx), tgt_mask_t, generator, greedy)
-
-        # subtype
+        tgt_mask = np.zeros((b, pad * pad), dtype=bool)
         sub_mask = np.zeros((b, self.enc.subtype_dim), dtype=bool)
         for i in range(b):
-            at = int(atype_np[i])
-            if at in M.NEEDS_SUBTYPE:
-                # BUILD/REWARD sub-types depend on which source tile was picked.
-                eng_src = (self.enc.to_engine_tile(int(src_np[i]), sizes[i], pad,
-                                                   uniform)
-                           if at in M.NEEDS_SOURCE else -1)
-                sub_mask[i] = batch["masks"][i].subtypes(at, eng_src)
-        sub_mask_t = _t(sub_mask, self.device, torch.bool)
-        src_for_sub = torch.where(src_applies, src_idx, torch.full_like(src_idx, -1))
-        sub_idx, lp_sub, _ = sample_masked(
-            self.net.subtype_logits(feat, ctx, atype, src_for_sub),
-            sub_mask_t, generator, greedy)
+            write_choice_masks(masks[i], int(turn.atype[i]), int(turn.src[i]),
+                               sizes[i], pad, tgt_mask[i], sub_mask[i])
+        info = turn.finish(tgt_mask, sub_mask)
 
-        value, _, _ = self.net.value_and_aux(ctx)
-
-        tgt_np = tgt_idx.cpu().numpy()
-        sub_np = sub_idx.cpu().numpy()
-        actions: list[Action] = []
-        for i in range(b):
-            at = int(atype_np[i])
-            size = sizes[i]
-            src = dst = sub = -1
-            if at in M.NEEDS_SOURCE:
-                src = self.enc.to_engine_tile(int(src_np[i]), size, pad, uniform)
-            if at in M.NEEDS_TARGET:
-                dst = self.enc.to_engine_tile(int(tgt_np[i]), size, pad, uniform)
-            elif at == C.A_CAPTURE:
-                dst = src
-            if at in M.NEEDS_SUBTYPE:
-                sub = int(sub_np[i])
-            actions.append(Action(at, src, dst, sub))
-
-        applies = {
-            "source": src_applies,
-            "target": _t(np.isin(atype_np, self._tgt_types), self.device, torch.bool),
-            "subtype": _t(np.isin(atype_np, self._sub_types), self.device, torch.bool),
-        }
-        logp = (lp_type
-                + lp_src * applies["source"]
-                + lp_tgt * applies["target"]
-                + lp_sub * applies["subtype"])
-        info = {
-            "logp": logp,
-            "value": value,
-            "atype": atype,
-            "src_idx": src_idx,
-            "tgt_idx": tgt_idx,
-            "sub_idx": sub_idx,
-            "type_mask": batch["type_mask"],
-            "src_mask": src_mask_t,
-            "tgt_mask": tgt_mask_t,
-            "sub_mask": sub_mask_t,
-            "spatial": batch["spatial"],
-            "global": batch["global"],
-            "valid": batch["valid"],
-        }
+        actions = [decode_action(int(turn.atype[i]), int(turn.src[i]),
+                                 int(turn.tgt[i]), int(turn.sub[i]), sizes[i], pad)
+                   for i in range(b)]
         return actions, info
 
     # --- training -------------------------------------------------------------
