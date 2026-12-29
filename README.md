@@ -7,9 +7,11 @@ Training a bot to play *The Battle of Polytopia* better than any human.
 ## Quickstart
 
 ```bash
-# One-time: create the venv and install (Windows / PowerShell shown; adapt for your OS)
-py -3.12 -m venv .venv
-.venv\Scripts\python -m pip install -e ".[dev]"
+# One-time: install everything into .venv, then check that it works.
+# On Linux: python3.12 scripts/setup_env.py
+py -3.12 scripts/setup_env.py
+
+# On Linux, use .venv/bin/python wherever the commands below say .venv\Scripts\python
 
 # Run the golden + property tests
 .venv\Scripts\python -m pytest
@@ -53,8 +55,8 @@ Scrub with the slider or ← / → / space.
 ### What's landed (M2 so far)
 
 ```bash
-# Install the training extras (cu128+ is required for Blackwell GPUs)
-.venv\Scripts\python -m pip install torch --index-url https://download.pytorch.org/whl/cu128
+# PyTorch is already installed: setup_env.py picks the cu128 build when it finds
+# an NVIDIA GPU (required for Blackwell) and the CPU build otherwise.
 
 # Tiny-map smoke run: should climb against RandomLegal within minutes
 .venv\Scripts\python -u -m polytrain.train --smoke
