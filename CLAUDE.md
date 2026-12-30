@@ -842,7 +842,10 @@ nights. Four mechanisms, all of them tested:
 | `checkpoint.save_atomic` | write-to-`.tmp` + `fsync` + `os.replace`, and rotates a `.bak`, so a crash mid-save cannot tear the file |
 | `checkpoint.load_resumable` | falls back to `.bak` if the primary is truncated; returns `None` rather than dying |
 
-`scripts/train_overnight.ps1` wraps all that in a restart loop, and
+`scripts/launch.py --config configs/run7.json --out <dir>` wraps all that in a
+restart loop on any OS, and `scripts/size_run.py` sizes a run for the machine.
+
+The older Windows form: `scripts/train_overnight.ps1` wraps all that in a restart loop, and
 `scripts/Register-Overnight.ps1` registers a **logon** scheduled task so the loop
 survives the reboot that follows a bugcheck:
 

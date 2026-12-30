@@ -1,0 +1,17 @@
+{
+  "curriculum": "standard",
+  "channels": 96,
+  "blocks": 8,
+  "size": 11,
+  "games": 48,
+  "rollout": 160,
+  "iters": 4000,
+  "max-turns": 0,
+  "league-scripted": true,
+  "snapshot-every": 10,
+  "save-every": 5,
+  "league-save-every": 20,
+  "eval-every": 25,
+  "eval-pairs": 16,
+  "workers": -1
+}

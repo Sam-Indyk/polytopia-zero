@@ -295,6 +295,21 @@ false diagnosis.
 
 ## Recommended order of work on the new machine
 
+Commands for steps 2 and 3, on Windows or Linux:
+
+```bash
+# Step 2: run 7 again, unchanged apart from playing its games on every core.
+python scripts/launch.py --config configs/run7.json --out checkpoints_run8
+# Step 3: size a bigger run for this machine, then start it.
+python scripts/size_run.py --config configs/run7.json --write configs/run7-here.json
+python scripts/launch.py --config configs/run7-here.json --out checkpoints_run9
+```
+
+`launch.py` restarts the run from its last save after a crash or a hang.
+`size_run.py` picks the most games at once and then the biggest network that
+learns as fast as they are played. Use `.venv/bin/python` (Linux) or
+`.venv\Scripts\python.exe`.
+
 1. **Parallel rollout** — built since this was written (`--workers`, see
    `CLAUDE.md`). What remains is measuring it on the training machine with
    `scripts/bench_rollout.py`.
