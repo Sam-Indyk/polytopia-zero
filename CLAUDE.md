@@ -15,7 +15,10 @@ Goal (PLAN.md): beat the game's built-in Crazy bots through the real Steam clien
 .venv\Scripts\python.exe -m polytrain.train_league --smoke --iters 50
 ```
 
-Always go through `.venv\Scripts\python.exe`. Python 3.12, numpy 2.4, numba 0.66,
+New machine: `py -3.12 scripts/setup_env.py` (Linux: `python3.12 scripts/setup_env.py`)
+creates the venv and checks it; `--check` re-checks an existing one.
+
+Always go through `.venv\Scripts\python.exe`. On Linux it is `.venv/bin/python`. Python 3.12, numpy 2.4, numba 0.66,
 torch 2.11+cu128 (the cu128 build is **required** — the dev GPU is Blackwell,
 compute capability 12.0; earlier CUDA builds won't run on it).
 
