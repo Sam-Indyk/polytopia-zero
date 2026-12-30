@@ -47,6 +47,10 @@ param(
   # be decided, which on a curriculum silently makes every late game a
   # score draw.
   [int]   $MaxTurns   = 0,
+  # Processes stepping the games while the trainer runs the network. 0 is the
+  # old single-process loop; -1 is one per core less one. Check what it buys on
+  # this machine first: python scripts/bench_rollout.py
+  [int]   $Workers    = 0,
   [string]$Log       = "runs_big.log"
 )
 
@@ -105,7 +109,7 @@ while ($attempt -lt $MaxRetries) {
     "--league-scripted",
     "--snapshot-every", "10", "--save-every", "5", "--league-save-every", "20",
     "--eval-every", "25", "--eval-pairs", "16",
-    "--max-turns", $MaxTurns
+    "--max-turns", $MaxTurns, "--workers", $Workers
   )
   if ($Curriculum) { $trainArgs += @("--curriculum", $Curriculum) }
 

@@ -27,7 +27,7 @@ from polyengine.core.actions import Action
 from polyengine.core.game import Game
 from polyengine.core.rules import load_ruleset
 from polynet import ARPolicy, NetConfig, PolyNet
-from polytrain.parallel import ParallelCollector, to_device
+from polytrain.parallel import ParallelCollector, default_workers
 from polytrain.pool import FrozenOpponent, SnapshotPool
 from polytrain import profiles
 from polytrain.ppo import PPOConfig, PPOLearner
@@ -98,10 +98,9 @@ def main() -> None:
     ap.add_argument("--shaping-anneal", type=int, default=60,
                     help="iterations over which shaping decays to zero")
     ap.add_argument("--workers", type=int, default=0,
-                    help="rollout worker processes (0 = single-process GPU). "
-                         "Worth it for SMALL nets only; see polytrain/parallel.py")
-    ap.add_argument("--worker-device", default="cpu", choices=("cpu", "cuda"),
-                    help="inference device inside rollout workers")
+                    help="processes stepping the games while this one runs the "
+                         "network. 0 = everything in one process, -1 = one per "
+                         "core less one; see polytrain/parallel.py")
     ap.add_argument("--pool-every", type=int, default=10,
                     help="snapshot the policy into the opponent pool every N iters (0=off)")
     ap.add_argument("--pool-prob", type=float, default=0.35,
@@ -157,10 +156,10 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     collector = None
-    if args.workers > 0:
-        collector = ParallelCollector(cfg.__dict__, workers=args.workers,
-                                      worker_device=args.worker_device)
-        print(f"parallel rollouts: {args.workers} workers on {args.worker_device}")
+    if args.workers:
+        collector = ParallelCollector(
+            args.games, args.workers if args.workers > 0 else default_workers())
+        print(f"parallel rollouts: {collector.workers} workers")
 
     pool = SnapshotPool(capacity=args.pool_size)
     snap_it = None
@@ -180,40 +179,38 @@ def main() -> None:
         if use_pool:
             snap, snap_it = pool.sample(rng)
 
+        frozen_policy = None
+        if use_pool:
+            frozen = FrozenOpponent(policy.net, snap, device)
+            frozen_policy = ARPolicy(frozen.net, rules, device=device)
+
         if collector is not None:
-            batch_np, stats = collector.collect(
-                policy.net, args.games, args.rollout, size=args.size,
+            roll, stats = collector.collect(
+                policy, args.rollout, size=args.size,
                 seed=args.seed + it * 1000, shaping=shaping,
-                max_turns=args.max_turns, opponent_state=snap)
-            if stats["n"] == 0:
-                continue
-            batch = to_device(batch_np, device)
-            n_steps = stats["n"]
+                max_turns=args.max_turns, games="pool" if use_pool else "self",
+                opponents={"pool": frozen_policy} if use_pool else None,
+                primary="pool")
+        elif use_pool:
+            def opponent(gs, _p=frozen_policy):
+                with torch.no_grad():
+                    acts, _ = _p.act([(g.state, g.current_player) for g in gs])
+                return acts
+
+            roll, stats, pool_games = collect(
+                policy, args.games, args.rollout, size=args.size,
+                seed=args.seed + it * 1000, shaping=shaping,
+                max_turns=args.max_turns, games=pool_games, opponent=opponent)
         else:
-            if use_pool:
-                frozen = FrozenOpponent(policy.net, snap, device)
-                frozen_policy = ARPolicy(frozen.net, rules, device=device)
+            roll, stats, games = collect(
+                policy, args.games, args.rollout, size=args.size,
+                seed=args.seed + it * 1000, shaping=shaping,
+                max_turns=args.max_turns, games=games)
+        if len(roll) == 0:
+            continue
+        n_steps = len(roll)
 
-                def opponent(gs, _p=frozen_policy):
-                    with torch.no_grad():
-                        acts, _ = _p.act([(g.state, g.current_player) for g in gs])
-                    return acts
-
-                roll, stats, pool_games = collect(
-                    policy, args.games, args.rollout, size=args.size,
-                    seed=args.seed + it * 1000, shaping=shaping,
-                    max_turns=args.max_turns, games=pool_games, opponent=opponent)
-            else:
-                roll, stats, games = collect(
-                    policy, args.games, args.rollout, size=args.size,
-                    seed=args.seed + it * 1000, shaping=shaping,
-                    max_turns=args.max_turns, games=games)
-            if len(roll) == 0:
-                continue
-            batch = roll.stack(device)
-            n_steps = len(roll)
-
-        logs = learner.update(batch, stats["adv"], stats["ret"])
+        logs = learner.update(roll.stack(device), stats["adv"], stats["ret"])
 
         ep = stats["episodes"]
         avg_len = np.mean(stats["lengths"]) if stats["lengths"] else 0

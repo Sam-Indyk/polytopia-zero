@@ -54,7 +54,6 @@ class Profile:
     games: int
     rollout: int
     env_workers: int              # processes stepping the engine (not DataLoader workers)
-    worker_device: str            # inference device inside those processes
     # optimisation
     minibatch: int
     epochs: int
@@ -75,8 +74,6 @@ class Profile:
                 setattr(args, key, getattr(self, key))
         if "workers" not in given and hasattr(args, "workers"):
             args.workers = self.env_workers
-        if "worker_device" not in given and hasattr(args, "worker_device"):
-            args.worker_device = self.worker_device
         if "precision" not in given and hasattr(args, "precision"):
             args.precision = self.precision
 
@@ -92,18 +89,18 @@ LAPTOP = Profile(
     name="laptop",
     channels=48, blocks=4,
     games=64, rollout=64,
-    env_workers=8, worker_device="cpu",
+    env_workers=15,
     minibatch=1024, epochs=3, precision="fp32",
     size=9, max_turns=60, league_size=12,
-    notes="RTX PRO 1000 (8 GB) + 16-core hybrid CPU. Small net so CPU rollout "
-          "workers are a win; see polytrain/parallel.py for the measurements.",
+    notes="RTX PRO 1000 (8 GB) + 16-core hybrid CPU. One rollout worker per "
+          "core, less one for the process that runs the network.",
 )
 
 SMOKE = Profile(
     name="smoke",
     channels=48, blocks=4,
     games=16, rollout=64,
-    env_workers=0, worker_device="cpu",
+    env_workers=0,
     minibatch=1024, epochs=3, precision="fp32",
     size=6, max_turns=40, league_size=8,
     notes="Tiny 6x6 sanity run: should beat RandomLegal within minutes.",
@@ -115,7 +112,7 @@ WORKSTATION = Profile(
     # it, which is why env_workers grows too.
     channels=384, blocks=20,
     games=1024, rollout=128,
-    env_workers=64, worker_device="cuda",
+    env_workers=64,
     minibatch=8192, epochs=3, precision="bf16",
     size=11, max_turns=100, league_size=40,
     notes="4x RTX PRO 6000 Blackwell (96 GB each) + Threadripper PRO. "
@@ -151,6 +148,6 @@ def autodetect() -> str:
 def describe(profile: Profile) -> str:
     return (f"profile={profile.name} net={profile.channels}x{profile.blocks} "
             f"games={profile.games} rollout={profile.rollout} "
-            f"env_workers={profile.env_workers}({profile.worker_device}) "
+            f"env_workers={profile.env_workers} "
             f"minibatch={profile.minibatch} precision={profile.precision} "
             f"size={profile.size}\n  {profile.notes}")

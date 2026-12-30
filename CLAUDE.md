@@ -616,18 +616,34 @@ The headline: **rollout time is flat across net sizes** — it is CPU-bound, so 
 bigger network is nearly free during collection and costs only in the PPO update.
 That is why growing the net was cheap and why item 1 below is still the ceiling.
 
-1. **Parallel rollout** is now the binding constraint (see below).
+1. **Turn on parallel rollout** and measure it on the training machine (below).
 2. **A bigger network still** — 160×12 fits, but only pays off with more
    parallel environments; otherwise the update dominates.
 
-**The one piece of engineering the target hardware genuinely needs:** the current
-multiprocess collector (`polytrain/parallel.py`) puts a full policy copy in every
-worker. Measured, that's a win for tiny nets (9.6k vs 3.8k steps/s) and *worse*
-for large ones (660 vs 2,660). Training currently uses **one core of sixteen**
-(measured 7% total CPU, GPU 25% idle-ish) because `train_league.py` is
-single-process. The architecture that scales is workers doing env/encode/mask
-over shared memory with one process batching GPU inference. See the table in
-`polytrain/parallel.py` and the hardware section of `PLAN.md`.
+### Parallel rollout: `--workers`
+
+`polytrain/parallel.py` steps, masks and encodes the games on worker processes
+over shared memory, while the trainer batches the network. `--workers -1` on
+`train_league.py` or `train.py` uses one worker per core less one; the default,
+0, is still the single-process loop. (`-Workers` on `train_overnight.ps1`.)
+
+**It must not change results, only time.** Every random draw happens in the
+trainer, so self-play is *bit-identical* to `rollout.collect` and no result
+depends on the worker count. `tests/test_parallel.py` asserts both. The reward
+book-keeping is shared (`_book`, `episode_outcome`, `_credit`, `_advantages`) and
+so is the sampling (`HeadSampler`), so change those rather than one of the loops.
+
+Measured on a 4-core cloud box with **no GPU**, 11x11, micro-steps/s:
+
+| 4 cores, CPU only | single process | 3 workers | |
+|---|---|---|---|
+| 48 games, network excluded | 1,454 | 3,626 | 2.5x |
+| 256 games, network excluded | 1,419 | 3,932 | 2.8x |
+| 48 games, 96x8 net *on the CPU* | 652 | 784 | 1.2x |
+
+The first two rows are what the workers do; the last shows the ceiling when the
+network is the bottleneck. **The speedup with a GPU has not been measured.** Run
+`scripts/bench_rollout.py` on the training machine before sizing a run on it.
 
 ## The training distribution: four axes, widened on a curriculum
 

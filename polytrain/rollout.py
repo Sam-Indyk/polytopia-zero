@@ -256,7 +256,6 @@ def collect(policy, n_games: int, rollout_steps: int, size: int = 9,
             game = games[gi]
             player = game.current_player
             key = (gi, player)
-            idx = len(roll)
 
             for k in STORE_KEYS:
                 roll.data[k].append(info[k][slot:slot + 1])
@@ -264,52 +263,22 @@ def collect(policy, n_games: int, rollout_steps: int, size: int = 9,
                 roll.applies[k].append(_applies(info["atype"][slot], k))
             roll.logp.append(info["logp"][slot:slot + 1])
             roll.value.append(info["value"][slot:slot + 1])
-            roll.traj.append(key)
-            # Count-based novelty on the action *type*. Paid on the transition
-            # that took it, so the credit lands where the choice was made.
-            at = int(actions_by_game[gi].atype)
-            roll.reward.append(novelty.bonus(at) if novelty else 0.0)
-            if novelty:
-                novelty.record(at)
-                stats["type_counts"][at] += 1
-            roll.terminal.append(False)
-
-            if shaping:
-                # Strictly potential-based: gamma * Phi(s') - Phi(s), and scaled
-                # into win-equivalents. Both matter.
-                #
-                # Without the gamma this is not the Ng-Harada-Russell form and
-                # the policy-invariance guarantee does not hold -- the agent
-                # gains by *sitting* on a high potential rather than converting
-                # it, which is precisely the stall-and-hoard behaviour we were
-                # trying to remove. Without the scale, Phi is in raw score
-                # points (thousands), and shaping measured **96% of all reward
-                # magnitude** -- the heuristic was the objective and the game
-                # outcome was a rounding error.
-                mat = evaluate(game, player) / C.SHAPING_SCALE
-                if key in prev_material:
-                    roll.reward[last_idx[key]] += shaping * (
-                        gamma * mat - prev_material[key])
-                prev_material[key] = mat
-
-            last_idx[key] = idx
+            mat = evaluate(game, player) / C.SHAPING_SCALE if shaping else 0.0
+            _book(roll, stats, last_idx, prev_material, key,
+                  int(actions_by_game[gi].atype), novelty, shaping, gamma, mat)
 
         for gi in live:
             game = games[gi]
             game.step(actions_by_game[gi])
             steps_played[gi] += 1
-            # `max_turns=None` defers to the game's own cap, which now scales
-            # with board size and seat count — a fixed 100 would cut every large
-            # or crowded game off long before it could be decided.
-            limit = game.state.turn_cap if max_turns is None else max_turns
-            if game.is_terminal() or game.state.turn >= limit:
+            if _hit_limit(game, max_turns):
                 seat = learner_seats[gi] if opponent is not None else None
                 _finish(game, gi, roll, last_idx, stats, steps_played[gi], seat,
                         seat_members[gi] if seat_members else None)
                 # Replacements keep the same world: a curriculum stage is a
                 # property of the iteration, not of one episode ending early.
                 games[gi] = _make_game(
-                    size, seed + 10_000 + gi * 7919 + stats["episodes"],
+                    size, _replacement_seed(seed, gi, stats["episodes"]),
                     map_types, specs[gi] if specs else None)
                 # ...but NOT the same seat count. `learner_seats` was computed
                 # once from the games this call started with, and a replacement
@@ -328,6 +297,55 @@ def collect(policy, n_games: int, rollout_steps: int, size: int = 9,
 
     advantages, returns = _gae(roll, policy, games, gamma, lam)
     return roll, {**stats, "adv": advantages, "ret": returns}, games
+
+
+def _replacement_seed(seed: int, gi: int, episodes: int) -> int:
+    """Seed for the game that replaces game `gi` once it has finished."""
+    return seed + 10_000 + gi * 7919 + episodes
+
+
+def _hit_limit(game, max_turns: int | None) -> bool:
+    # `max_turns=None` defers to the game's own cap, which now scales with board
+    # size and seat count — a fixed 100 would cut every large or crowded game
+    # off long before it could be decided.
+    limit = game.state.turn_cap if max_turns is None else max_turns
+    return game.is_terminal() or game.state.turn >= limit
+
+
+def _book(roll, stats, last_idx, prev_material, key, atype: int, novelty,
+          shaping: float, gamma: float, material) -> None:
+    """Reward bookkeeping for one learner decision, about to be stored.
+
+    `material` is the heuristic potential of the state the decision was taken
+    in, already divided by `C.SHAPING_SCALE`; it is only read when shaping is on.
+    """
+    idx = len(roll.traj)
+    roll.traj.append(key)
+    # Count-based novelty on the action *type*. Paid on the transition that took
+    # it, so the credit lands where the choice was made.
+    roll.reward.append(novelty.bonus(atype) if novelty else 0.0)
+    if novelty:
+        novelty.record(atype)
+        stats["type_counts"][atype] += 1
+    roll.terminal.append(False)
+
+    if shaping:
+        # Strictly potential-based: gamma * Phi(s') - Phi(s), and scaled into
+        # win-equivalents. Both matter.
+        #
+        # Without the gamma this is not the Ng-Harada-Russell form and the
+        # policy-invariance guarantee does not hold -- the agent gains by
+        # *sitting* on a high potential rather than converting it, which is
+        # precisely the stall-and-hoard behaviour we were trying to remove.
+        # Without the scale, Phi is in raw score points (thousands), and shaping
+        # measured **96% of all reward magnitude** -- the heuristic was the
+        # objective and the game outcome was a rounding error.
+        if key in prev_material:
+            roll.reward[last_idx[key]] += shaping * (
+                gamma * material - prev_material[key])
+        prev_material[key] = material
+
+    last_idx[key] = idx
 
 
 def _applies(atype, head) -> torch.Tensor:
@@ -439,44 +457,65 @@ def terminal_rewards(game) -> list[float]:
             for p in range(n)]
 
 
-def _finish(game, gi, roll, last_idx, stats, length, learner_seat=None,
-            seat_members=None):
-    """Credit terminal reward to each stored player's final transition."""
-    winner = game.winner() if game.is_terminal() else _score_winner(game)
-    stats["episodes"] += 1
-    stats["wins"][winner] += 1
-    stats["lengths"].append(length)
+def episode_outcome(game, learner_seat: int | None = None) -> dict:
+    """Everything the trainer needs from a finished game, as plain Python.
+
+    Separate from `_credit` because in a parallel rollout the game lives in a
+    worker process and the trajectories live in the parent: this half runs where
+    the game is and its result is small enough to pickle.
+    """
+    n = game.state.n_players
+    out = {
+        "n_players": n,
+        "winner": game.winner() if game.is_terminal() else _score_winner(game),
+        "rewards": terminal_rewards(game),
+        "conquered": conquered(game) >= 0,
+        # A treaty makes a game unwinnable by construction -- neither side may
+        # take the other's cities -- so peace-locked games are exactly the ones
+        # that run the cap and pay nothing. Counted so the log can show it.
+        "peace": any(int(v) for v in game.state.peace),
+    }
     if learner_seat is not None:
-        stats.setdefault("learner_result", []).append(
-            pairwise_score(game, learner_seat))
+        out["learner_seat"] = learner_seat
+        out["learner_result"] = pairwise_score(game, learner_seat)
+        out["head_to_head"] = {q: head_to_head(game, learner_seat, q)
+                               for q in range(n) if q != learner_seat}
+    return out
+
+
+def _credit(out: dict, gi, roll, last_idx, stats, length, seat_members=None):
+    """Book a finished game and pay each stored player's final transition."""
+    stats["episodes"] += 1
+    stats["wins"][out["winner"]] += 1
+    stats["lengths"].append(length)
+    if "learner_seat" in out:
+        stats.setdefault("learner_result", []).append(out["learner_result"])
         # One result per opponent *identity*, so a league member is rated on how
         # the learner did against it specifically rather than on a number
         # smeared across however many seats it happened to fill.
         if seat_members:
             per = stats.setdefault("member_results", {})
             for seat, name in seat_members.items():
-                if seat == learner_seat or seat >= game.state.n_players:
-                    continue
-                per.setdefault(name, []).append(
-                    head_to_head(game, learner_seat, seat))
-    rewards = terminal_rewards(game)
+                if seat in out["head_to_head"]:
+                    per.setdefault(name, []).append(out["head_to_head"][seat])
     stats.setdefault("conquests", 0)
     stats.setdefault("stalls", 0)
-    if conquered(game) >= 0:
-        stats["conquests"] += 1
-    else:
-        stats["stalls"] += 1
-    # A treaty makes a game unwinnable by construction -- neither side may take
-    # the other's cities -- so peace-locked games are exactly the ones that run
-    # the cap and pay nothing. Counted so the log can show it happening.
-    if any(int(v) for v in game.state.peace):
+    stats["conquests" if out["conquered"] else "stalls"] += 1
+    if out["peace"]:
         stats["peace_games"] = stats.get("peace_games", 0) + 1
-    for p in range(game.state.n_players):
+    for p in range(out["n_players"]):
         key = (gi, p)
         if key not in last_idx:
             continue
-        roll.reward[last_idx[key]] += rewards[p]
+        roll.reward[last_idx[key]] += out["rewards"][p]
         roll.terminal[last_idx[key]] = True
+
+
+def _finish(game, gi, roll, last_idx, stats, length, learner_seat=None,
+            seat_members=None):
+    """Credit terminal reward to each stored player's final transition."""
+    _credit(episode_outcome(game, learner_seat), gi, roll, last_idx, stats,
+            length, seat_members)
 
 
 def _score_winner(game) -> int:
@@ -515,27 +554,39 @@ def _gae(roll: Rollout, policy, games, gamma: float, lam: float):
     `policy` and `games` were already parameters, for exactly this, and were
     never used.
     """
+    chains = _chains(roll)
+    boot: dict[tuple[int, int], float] = {}
+    if games is not None and policy is not None:
+        keys = [k for k in _open_chains(roll, chains) if k[0] < len(games)]
+        if keys:
+            vals = policy.state_value([(games[gi].state, p) for gi, p in keys])
+            boot = {k: float(v) for k, v in zip(keys, vals)}
+    return _advantages(roll, chains, boot, gamma, lam)
+
+
+def _chains(roll) -> dict[tuple[int, int], list[int]]:
+    """Transition indices grouped by (game, player), in the order played."""
+    chains: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for i, key in enumerate(roll.traj):
+        chains[key].append(i)
+    return chains
+
+
+def _open_chains(roll, chains) -> list[tuple[int, int]]:
+    """Chains still running at the cut, which are the ones that need a bootstrap.
+
+    A chain whose last transition is terminal needs none, and a game that was
+    replaced after finishing already terminated its chain.
+    """
+    return [key for key, idxs in chains.items() if not roll.terminal[idxs[-1]]]
+
+
+def _advantages(roll, chains, boot, gamma: float, lam: float):
+    """The GAE recursion, given a bootstrap value for each open chain."""
     n = len(roll)
     values = np.array([float(v) for v in roll.value], dtype=np.float64)
     rewards = np.array(roll.reward, dtype=np.float64)
     adv = np.zeros(n, dtype=np.float64)
-
-    chains: dict[tuple[int, int], list[int]] = defaultdict(list)
-    for i, key in enumerate(roll.traj):
-        chains[key].append(i)
-
-    # One batched value pass for every chain still running at the cut. A chain
-    # whose last transition is terminal needs no bootstrap, and a game that was
-    # replaced after finishing already terminated its chain.
-    open_chains = [key for key, idxs in chains.items() if not roll.terminal[idxs[-1]]]
-    boot: dict[tuple[int, int], float] = {}
-    if open_chains and games is not None and policy is not None:
-        pairs = [(games[gi].state, p) for gi, p in open_chains
-                 if gi < len(games)]
-        keys = [k for k in open_chains if k[0] < len(games)]
-        if pairs:
-            vals = policy.state_value(pairs)
-            boot = {k: float(v) for k, v in zip(keys, vals)}
 
     for key, idxs in chains.items():
         last_gae = 0.0

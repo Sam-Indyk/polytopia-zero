@@ -17,7 +17,7 @@ from polytrain import profiles
 def args_stub(**kw):
     base = dict(channels=None, blocks=None, games=1, rollout=1, minibatch=1,
                 epochs=1, size=1, max_turns=1, league_size=1, workers=0,
-                worker_device="cpu", precision="fp32")
+                precision="fp32")
     base.update(kw)
     return SimpleNamespace(**base)
 
@@ -29,7 +29,6 @@ def test_all_profiles_are_self_consistent():
         assert p.games > 0 and p.rollout > 0
         assert p.minibatch > 0 and p.epochs > 0
         assert p.precision in ("fp32", "bf16", "fp8")
-        assert p.worker_device in ("cpu", "cuda")
         assert p.notes, f"{name} should explain itself"
 
 
